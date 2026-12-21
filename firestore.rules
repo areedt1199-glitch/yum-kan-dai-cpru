@@ -1,0 +1,488 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function unchanged(keys) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(keys);
+    }
+
+    // ผู้ดูแลระบบ = มีเอกสาร /admins/{uid} (เพิ่มได้จาก Firebase console เท่านั้น)
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(uid()));
+    }
+
+    // ผู้ใช้ที่ถูกระงับ ลงของ ขอยืม แชท และรีวิวไม่ได้
+    function notBanned() {
+      return !get(/databases/$(database)/documents/users/$(uid())).data.get('banned', false);
+    }
+
+    // ยืนยันอีเมลแล้ว (บัญชี Google ผ่านอัตโนมัติ)
+    function emailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    function requestBefore(rid) {
+      return get(/databases/$(database)/documents/requests/$(rid)).data;
+    }
+
+    function requestAfter(rid) {
+      return getAfter(/databases/$(database)/documents/requests/$(rid)).data;
+    }
+
+    function isParticipant(req) {
+      return uid() == req.borrowerId || uid() == req.ownerId;
+    }
+
+    // คำขอนี้เพิ่งเปลี่ยนจาก "กำลังยืม" เป็น "คืนแล้ว" ในชุดคำสั่งเดียวกัน
+    function returnedNow(rid) {
+      return requestBefore(rid).status == 'borrowed'
+        && requestAfter(rid).status == 'returned';
+    }
+
+    // ผู้ดูแลระบบเห็นแชทและรูปหลักฐาน เฉพาะคำขอที่มีการแจ้งปัญหา
+    function adminCanInspect(req) {
+      return req.get('disputeStatus', '') != '' && isAdmin();
+    }
+
+    // ---------------- admins ----------------
+    match /admins/{adminId} {
+      allow read: if signedIn() && (uid() == adminId || isAdmin());
+      allow write: if false;
+    }
+
+    // ---------------- users ----------------
+
+    // คะแนนเพิ่มได้ทีละ 1 รีวิว และต้องมีเอกสารรีวิวใหม่ของผู้ให้คะแนนในชุดคำสั่งเดียวกัน
+    function ratingFromNewReview(userId) {
+      let reviewId = request.resource.data.lastReviewId;
+      let review = getAfter(/databases/$(database)/documents/reviews/$(reviewId)).data;
+      return !exists(/databases/$(database)/documents/reviews/$(reviewId))
+        && review.reviewerId == uid()
+        && review.targetId == userId
+        && request.resource.data.ratingCount == resource.data.get('ratingCount', 0) + 1
+        && request.resource.data.ratingSum == resource.data.get('ratingSum', 0) + review.rating;
+    }
+
+    // สถิติการคืนเพิ่มได้เฉพาะตอนที่คำขอของผู้ยืมคนนี้เพิ่งถูกปิดว่าคืนแล้ว
+    function returnStatsFromReturn(userId) {
+      let rid = request.resource.data.lastReturnId;
+      let req = requestAfter(rid);
+      let onTime = req.onTime == true;
+      let oldStats = resource.data.returnStats;
+      let newStats = request.resource.data.returnStats;
+      return returnedNow(rid)
+        && req.borrowerId == userId
+        && isParticipant(req)
+        && newStats.total == oldStats.total + 1
+        && newStats.onTime == oldStats.onTime + (onTime ? 1 : 0)
+        && newStats.late == oldStats.late + (onTime ? 0 : 1);
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && uid() == userId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 60
+        && request.resource.data.get('rating', 0) == 0
+        && request.resource.data.get('ratingSum', 0) == 0
+        && request.resource.data.ratingCount == 0
+        && request.resource.data.returnStats.total == 0
+        && request.resource.data.get('banned', false) == false
+        && (request.resource.data.get('emailVerified', false) == false || emailVerified());
+
+      allow update: if signedIn() && (
+        // เจ้าของบัญชีแก้ชื่อ รูป และรายชื่อที่บล็อก
+        (uid() == userId
+          && changedOnly(['name', 'photo', 'blocked'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 60
+          && request.resource.data.photo.size() < 300000
+          && request.resource.data.blocked is list
+          && request.resource.data.blocked.size() <= 500)
+        ||
+        // ป้าย "ยืนยันอีเมลแล้ว" ตั้งได้เมื่อ token ยืนยันแล้วจริง
+        (uid() == userId
+          && changedOnly(['emailVerified'])
+          && request.resource.data.emailVerified == true
+          && emailVerified())
+        ||
+        // คะแนนจากรีวิว
+        (uid() != userId
+          && changedOnly(['ratingSum', 'ratingCount', 'lastReviewId'])
+          && ratingFromNewReview(userId))
+        ||
+        // สถิติการคืน (ผู้ยืมคืนด้วยรหัส หรือเจ้าของยืนยันรับคืน)
+        (changedOnly(['returnStats', 'lastReturnId'])
+          && returnStatsFromReturn(userId))
+        ||
+        // ผู้ดูแลระบบระงับ/ยกเลิกระงับผู้ใช้
+        (uid() != userId
+          && changedOnly(['banned', 'bannedBy', 'bannedAt'])
+          && request.resource.data.banned is bool
+          && isAdmin())
+      );
+
+      // ลบบัญชีด้วยตัวเอง (PDPA)
+      allow delete: if signedIn() && uid() == userId;
+    }
+
+    // ---------------- แจ้งเตือนในแอพ ----------------
+    // คู่กรณีของคำขอเขียนแจ้งเตือนถึงกันได้ เจ้าของกล่องอ่าน/ทำเครื่องหมายอ่านแล้ว/ลบได้
+    function notificationValid(userId) {
+      let d = request.resource.data;
+      let req = requestAfter(d.requestId);
+      return d.keys().hasOnly(['type', 'title', 'body', 'requestId', 'fromId', 'read', 'createdAt'])
+        && d.fromId == uid()
+        && d.read == false
+        && d.createdAt == request.time
+        && d.type in ['new_request', 'approved', 'rejected', 'handover', 'returned', 'message', 'dispute', 'review']
+        && d.title is string && d.title.size() <= 120
+        && d.body is string && d.body.size() <= 300
+        && isParticipant(req)
+        && (userId == req.ownerId || userId == req.borrowerId);
+    }
+
+    match /users/{userId}/notifications/{notificationId} {
+      allow read, delete: if signedIn() && uid() == userId;
+      allow update: if signedIn() && uid() == userId
+        && changedOnly(['read']) && request.resource.data.read == true;
+      allow create, update: if signedIn() && uid() != userId && notificationValid(userId);
+    }
+
+    // ---------------- items ----------------
+    function validItem(data) {
+      return data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.category is string
+        && data.tags is list
+        && data.tags.size() <= 10
+        && data.imageBase64 is string
+        && data.imageBase64.size() < 300000
+        && data.status in ['available', 'borrowed']
+        && validTerms(data);
+    }
+
+    // เงื่อนไขการยืม (ไม่ระบุได้ ใช้ค่าเริ่มต้น)
+    function validTerms(data) {
+      return data.get('value', 0) is int
+        && data.get('value', 0) >= 0
+        && data.get('value', 0) <= 1000000
+        && data.get('deposit', 0) is int
+        && data.get('deposit', 0) >= 0
+        && data.get('deposit', 0) <= 1000000
+        && data.get('maxDays', 90) is int
+        && data.get('maxDays', 90) >= 1
+        && data.get('maxDays', 90) <= 90
+        && data.get('conditions', '') is string
+        && data.get('conditions', '').size() <= 500;
+    }
+
+    // ผู้ยืมยอมรับเงื่อนไขที่ตรงกับของจริง และขอยืมไม่เกินระยะที่เจ้าของกำหนด
+    function termsMatch(item) {
+      let terms = request.resource.data.terms;
+      return request.resource.data.termsAccepted == true
+        && request.resource.data.termsAcceptedAt == request.time
+        && terms.value == item.get('value', 0)
+        && terms.deposit == item.get('deposit', 0)
+        && terms.maxDays == item.get('maxDays', 90)
+        && terms.conditions == item.get('conditions', '')
+        && request.resource.data.dueDate
+             <= request.time + duration.value(item.get('maxDays', 90) + 1, 'd');
+    }
+
+    match /items/{itemId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && emailVerified()
+        && notBanned()
+        && request.resource.data.ownerId == uid()
+        && request.resource.data.status == 'available'
+        && request.resource.data.get('hidden', false) == false
+        && validItem(request.resource.data);
+
+      allow update: if signedIn() && (
+        (resource.data.ownerId == uid()
+          && request.resource.data.ownerId == resource.data.ownerId
+          && unchanged(['hidden'])
+          && validItem(request.resource.data))
+        ||
+        // ผู้ดูแลระบบซ่อน/เลิกซ่อนรายการ
+        (changedOnly(['hidden', 'updatedAt'])
+          && request.resource.data.hidden is bool
+          && isAdmin())
+        ||
+        // ผู้ยืมคืนของด้วยรหัสสำเร็จ ของจึงกลับมาว่าง
+        (changedOnly(['status', 'updatedAt', 'lastRequestId'])
+          && request.resource.data.status == 'available'
+          && returnedNow(request.resource.data.lastRequestId)
+          && requestAfter(request.resource.data.lastRequestId).itemId == itemId
+          && requestAfter(request.resource.data.lastRequestId).borrowerId == uid())
+      );
+
+      allow delete: if signedIn() && (resource.data.ownerId == uid() || isAdmin());
+    }
+
+    // ---------------- requests ----------------
+    match /requests/{requestId} {
+      function isOwner() {
+        return resource.data.ownerId == uid();
+      }
+
+      function isBorrower() {
+        return resource.data.borrowerId == uid();
+      }
+
+      function from(status) {
+        return resource.data.status == status;
+      }
+
+      function to(status) {
+        return request.resource.data.status == status;
+      }
+
+      function chatOpen() {
+        return resource.data.status in ['approved', 'borrowed', 'returned'];
+      }
+
+      function stamped(field) {
+        return request.resource.data[field] == request.time;
+      }
+
+      function secretCode(role) {
+        return get(/databases/$(database)/documents/requests/$(requestId)/secrets/$(role)).data.code;
+      }
+
+      function hasPhotoAfter(slot) {
+        return existsAfter(/databases/$(database)/documents/requests/$(requestId)/photos/$(slot));
+      }
+
+      // คืนตรงเวลา = คืนภายในสิ้นวันกำหนดคืน (เผื่อเวลาเครื่องคลาดเคลื่อน 10 นาที)
+      function onTimeValid() {
+        let deadline = resource.data.dueDate + duration.value(12, 'h');
+        let slack = duration.value(10, 'm');
+        return (request.resource.data.onTime == true && request.time <= deadline + slack)
+          || (request.resource.data.onTime == false && request.time >= deadline - slack);
+      }
+
+      function readAtValid(field) {
+        return request.resource.data[field] is timestamp
+          && request.resource.data[field] <= request.time + duration.value(10, 'm');
+      }
+
+      allow read: if signedIn() && (isBorrower() || isOwner() || isAdmin());
+
+      allow create: if signedIn()
+        && emailVerified()
+        && notBanned()
+        && termsMatch(get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data)
+        && request.resource.data.borrowerId == uid()
+        && request.resource.data.ownerId != uid()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.dueDate is timestamp
+        && request.resource.data.message.size() <= 300
+        && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.ownerId
+             == request.resource.data.ownerId
+        && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.status
+             == 'available'
+        && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.get('hidden', false)
+             == false
+        && !(uid() in get(/databases/$(database)/documents/users/$(request.resource.data.ownerId))
+             .data.get('blocked', []));
+
+      allow update: if signedIn()
+        && unchanged(['itemId', 'borrowerId', 'ownerId', 'dueDate', 'createdAt'])
+        && (
+          // เจ้าของอนุมัติหรือปฏิเสธคำขอ
+          (isOwner() && from('pending') && (to('approved') || to('rejected'))
+            && changedOnly(['status', 'updatedAt']))
+          ||
+          // เจ้าของยกเลิกการอนุมัติก่อนส่งมอบ
+          (isOwner() && from('approved') && to('rejected')
+            && changedOnly(['status', 'updatedAt']))
+          ||
+          // เจ้าของส่งมอบของ: ต้องกรอกรหัสรับของของผู้ยืมให้ถูก และถ่ายรูปในชุดเดียวกัน
+          (isOwner() && from('approved') && to('borrowed')
+            && changedOnly(['status', 'handoverCode', 'borrowedAt', 'updatedAt'])
+            && stamped('borrowedAt')
+            && request.resource.data.handoverCode == secretCode('borrower')
+            && hasPhotoAfter('handover_owner'))
+          ||
+          // ผู้ยืมคืนของ: ต้องกรอกรหัสรับคืนของเจ้าของให้ถูก และถ่ายรูปในชุดเดียวกัน
+          (isBorrower() && from('borrowed') && to('returned')
+            && changedOnly(['status', 'returnCode', 'returnedAt', 'returnedBy', 'onTime', 'updatedAt'])
+            && stamped('returnedAt')
+            && request.resource.data.returnedBy == uid()
+            && onTimeValid()
+            && request.resource.data.returnCode == secretCode('owner')
+            && hasPhotoAfter('return_borrower'))
+          ||
+          // เจ้าของยืนยันรับคืนเอง (กรณีผู้ยืมกรอกรหัสไม่ได้) ต้องถ่ายรูป
+          (isOwner() && from('borrowed') && to('returned')
+            && changedOnly(['status', 'returnedAt', 'returnedBy', 'onTime', 'updatedAt'])
+            && stamped('returnedAt')
+            && request.resource.data.returnedBy == uid()
+            && onTimeValid()
+            && hasPhotoAfter('return_owner'))
+          ||
+          // รีวิวหลังคืนของ
+          (isOwner() && from('returned') && changedOnly(['reviewedByOwner']))
+          ||
+          (isBorrower() && from('returned') && changedOnly(['reviewedByBorrower']))
+          ||
+          // แชท: บันทึกเวลาข้อความล่าสุด
+          ((isOwner() || isBorrower()) && chatOpen()
+            && changedOnly(['lastMessageAt', 'lastMessageBy'])
+            && stamped('lastMessageAt')
+            && request.resource.data.lastMessageBy == uid())
+          ||
+          // แชท: บันทึกว่าอ่านแล้ว
+          (isOwner() && changedOnly(['ownerReadAt']) && readAtValid('ownerReadAt'))
+          ||
+          (isBorrower() && changedOnly(['borrowerReadAt']) && readAtValid('borrowerReadAt'))
+          ||
+          // แจ้งปัญหาถึงผู้ดูแลระบบ
+          ((isOwner() || isBorrower()) && chatOpen()
+            && changedOnly(['disputeStatus', 'disputedBy', 'disputedAt'])
+            && request.resource.data.disputeStatus == 'open'
+            && request.resource.data.disputedBy == uid()
+            && stamped('disputedAt'))
+          ||
+          // ผู้ดูแลระบบ: ยกเลิกคำขอที่ยังไม่ส่งมอบ
+          (changedOnly(['status', 'updatedAt'])
+            && to('rejected')
+            && (from('pending') || from('approved'))
+            && isAdmin())
+          ||
+          // ผู้ดูแลระบบ: ปิดเรื่องที่แจ้งปัญหา
+          (changedOnly(['disputeStatus', 'disputeNote'])
+            && request.resource.data.disputeStatus in ['open', 'resolved', 'dismissed']
+            && isAdmin())
+        );
+
+      allow delete: if signedIn() && isBorrower() && from('pending');
+    }
+
+    // ---------------- รหัสยืนยัน (เห็นได้เฉพาะเจ้าของรหัส) ----------------
+    // ผู้ยืมถือรหัสรับของ (secrets/borrower) เจ้าของถือรหัสรับคืน (secrets/owner)
+    function isCodeHolder(role, req) {
+      return (role == 'borrower' && uid() == req.borrowerId)
+        || (role == 'owner' && uid() == req.ownerId);
+    }
+
+    match /requests/{requestId}/secrets/{role} {
+      allow read: if signedIn() && isCodeHolder(role, requestBefore(requestId));
+      allow create: if signedIn()
+        && isCodeHolder(role, requestAfter(requestId))
+        && request.resource.data.keys().hasOnly(['code', 'createdAt'])
+        && request.resource.data.code is string
+        && request.resource.data.code.matches('^[0-9]{6}$');
+      allow update, delete: if false;
+    }
+
+    // ---------------- รูปหลักฐาน (บันทึกแล้วแก้ไข/ลบไม่ได้) ----------------
+    function photoSlotAllowed(slot, req) {
+      return (slot == 'handover_owner' && uid() == req.ownerId && req.status == 'borrowed')
+        || (slot == 'handover_borrower' && uid() == req.borrowerId && req.status == 'borrowed')
+        || (slot == 'return_borrower' && uid() == req.borrowerId && req.status == 'returned')
+        || (slot == 'return_owner' && uid() == req.ownerId && req.status == 'returned');
+    }
+
+    match /requests/{requestId}/photos/{slot} {
+      allow read: if signedIn() && (
+        isParticipant(requestBefore(requestId))
+        || adminCanInspect(requestBefore(requestId)));
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['image', 'uid', 'createdAt'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.image is string
+        && request.resource.data.image.size() > 0
+        && request.resource.data.image.size() < 300000
+        && request.resource.data.createdAt == request.time
+        && photoSlotAllowed(slot, requestAfter(requestId));
+      allow update, delete: if false;
+    }
+
+    // ---------------- แชท (เปิดหลังเจ้าของอนุมัติ) ----------------
+    match /requests/{requestId}/messages/{messageId} {
+      allow read: if signedIn() && (
+        isParticipant(requestBefore(requestId))
+        || adminCanInspect(requestBefore(requestId)));
+      allow create: if signedIn()
+        && isParticipant(requestBefore(requestId))
+        && requestBefore(requestId).status in ['approved', 'borrowed', 'returned']
+        && notBanned()
+        && request.resource.data.keys().hasOnly(['senderId', 'type', 'text', 'lat', 'lng', 'createdAt'])
+        && request.resource.data.senderId == uid()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 1000
+        && (request.resource.data.type == 'text'
+          || (request.resource.data.type == 'location'
+            && request.resource.data.lat is number
+            && request.resource.data.lng is number));
+      allow update, delete: if false;
+    }
+
+    // ---------------- reviews ----------------
+    function reviewAllowed(req) {
+      return req.status == 'returned'
+        && ((uid() == req.borrowerId && request.resource.data.targetId == req.ownerId)
+          || (uid() == req.ownerId && request.resource.data.targetId == req.borrowerId));
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && notBanned()
+        && request.resource.data.reviewerId == uid()
+        && reviewId == request.resource.data.requestId + '_' + uid()
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && request.resource.data.comment.size() <= 500
+        && reviewAllowed(requestBefore(request.resource.data.requestId));
+
+      allow update, delete: if false;
+    }
+
+    // ---------------- reports ----------------
+    match /reports/{reportId} {
+      allow create: if signedIn()
+        && request.resource.data.reporterId == uid()
+        && request.resource.data.targetId is string
+        && request.resource.data.reason is string
+        && request.resource.data.detail.size() <= 500
+        && request.resource.data.get('status', 'open') == 'open'
+        && (request.resource.data.get('targetType', '') != 'request'
+          || isParticipant(requestBefore(request.resource.data.targetId)));
+      allow read: if isAdmin();
+      allow update: if changedOnly(['status', 'resolvedBy', 'resolvedAt', 'adminNote'])
+        && request.resource.data.status in ['open', 'resolved', 'dismissed']
+        && isAdmin();
+      allow delete: if false;
+    }
+  }
+}

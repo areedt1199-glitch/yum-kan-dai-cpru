@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "237800585883",
+    "project_id": "yumkandai",
+    "storage_bucket": "yumkandai.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:237800585883:android:aa955026e571a90a58e43e",
+        "android_client_info": {
+          "package_name": "com.yumkandai.yum_kan_dai"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCcwn9nDRba_NUYhfvv86Ct44paRnN9kpY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
